@@ -744,6 +744,7 @@
       timerId: null,
       chart: null,
       chartTheme: null,
+      zoomMs: null, // { min: number, max: number } | null
       showTop3Max: false,
       showTop3Min: false,
       customCells: [],
@@ -786,7 +787,7 @@
       document.documentElement.setAttribute("data-theme", theme);
       localStorage.setItem("pylon_theme", theme);
       document.getElementById("themeBtn").textContent = theme === "dark" ? "Světlý režim" : "Tmavý režim";
-      if (state.chart) renderChart();
+      if (state.chart) renderChart(false);
     }
 
     document.getElementById("themeBtn").addEventListener("click", () => {
@@ -961,7 +962,7 @@
       renderPilesAndModules(latest);
       renderCellPicker(latest);
       renderSelectedCellChips();
-      renderChart();
+      renderChart(false);
       if (state.activeTab === "analysis") {
         renderAnalysis();
       }
@@ -1086,7 +1087,7 @@
         state.customCells.push({ pileIdx, globalIdx, label });
       }
       renderSelectedCellChips();
-      renderChart();
+      renderChart(false);
       const latest = state.latestRow || state.rows[state.rows.length - 1];
       if (latest) renderPilesAndModules(latest);
     }
@@ -1115,7 +1116,7 @@
         btn.addEventListener("click", () => {
           state.customCells.splice(Number(btn.dataset.del), 1);
           renderSelectedCellChips();
-          renderChart();
+          renderChart(false);
           const latest = state.latestRow || state.rows[state.rows.length - 1];
           if (latest) renderPilesAndModules(latest);
         });
@@ -1136,7 +1137,7 @@
           const i = Number(el.dataset.idx);
           state.seriesConfig[i].enabled = !state.seriesConfig[i].enabled;
           renderSeriesToggles();
-          renderChart();
+          renderChart(false);
         });
       });
     }
@@ -1149,25 +1150,50 @@
       return found ? found.v : null;
     }
 
+    function getCurrentZoomBounds() {
+      if (!state.chart) return null;
+      const xScale = state.chart.scales?.x;
+      if (!xScale || state.rows.length < 2) return null;
+
+      const fullMin = new Date(state.rows[0].recorded_at).getTime();
+      const fullMax = new Date(state.rows[state.rows.length - 1].recorded_at).getTime();
+
+      const curMin = typeof xScale.min === "number" ? xScale.min : fullMin;
+      const curMax = typeof xScale.max === "number" ? xScale.max : fullMax;
+
+      if (curMax > curMin && (curMax - curMin) < (fullMax - fullMin) * 0.99) {
+        return { min: curMin, max: curMax };
+      }
+      return null;
+    }
+
+    function syncZoomStateFromChart() {
+      state.zoomMs = getCurrentZoomBounds();
+      updateZoomBadge();
+    }
+
     function updateZoomBadge() {
       const badge = document.getElementById("zoomBadge");
-      if (!badge || !state.chart) return;
-      const zoomed = typeof state.chart.isZoomedOrPanned === "function" && state.chart.isZoomedOrPanned();
-      badge.style.display = zoomed ? "inline-block" : "none";
+      if (!badge) return;
+      badge.style.display = state.zoomMs ? "inline-block" : "none";
     }
 
     function renderChart(resetZoomFlag = false) {
+      if (resetZoomFlag) {
+        state.zoomMs = null;
+      } else if (state.chart && !state.zoomMs) {
+        state.zoomMs = getCurrentZoomBounds();
+      }
+
       const isDark = document.documentElement.getAttribute("data-theme") === "dark";
       const gridColor = isDark ? "rgba(148, 163, 184, 0.12)" : "rgba(15, 23, 42, 0.08)";
       const tickColor = isDark ? "#94a3b8" : "#64748b";
 
       const showDate = state.rangeMinutes > 720;
-      const labels = state.rows.map(r => {
-        const d = new Date(r.recorded_at);
-        return showDate
-          ? d.toLocaleString("cs-CZ", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" })
-          : d.toLocaleTimeString("cs-CZ", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
-      });
+      const points = state.rows.map(r => ({
+        x: new Date(r.recorded_at).getTime(),
+        row: r
+      }));
 
       const extractors = {
         cellMax:  r => r.cell_max_voltage_v,
@@ -1188,11 +1214,11 @@
       activeSeries.forEach(s => {
         datasets.push({
           label: s.label,
-          data: state.rows.map(extractors[s.key]),
+          data: points.map(p => ({ x: p.x, y: extractors[s.key](p.row) })),
           borderColor: s.color,
           backgroundColor: s.color + "22",
           borderWidth: 2,
-          pointRadius: state.rows.length > 180 ? 0 : 2,
+          pointRadius: points.length > 180 ? 0 : 2,
           pointHoverRadius: 4,
           tension: 0.2,
           yAxisID: s.yAxisID
@@ -1217,7 +1243,7 @@
         top3Max.forEach((c, idx) => {
           datasets.push({
             label: `Top ${idx + 1} max: #${c.globalIdx} (M${c.pileMod}/Č${c.cellInMod})`,
-            data: state.rows.map(r => getCellVoltageFromRow(r, state.selectedPileIdx, c.globalIdx)),
+            data: points.map(p => ({ x: p.x, y: getCellVoltageFromRow(p.row, state.selectedPileIdx, c.globalIdx) })),
             borderColor: ["#f59e0b", "#fbbf24", "#fcd34d"][idx],
             borderWidth: 1.8,
             borderDash: [5, 3],
@@ -1232,7 +1258,7 @@
         top3Min.forEach((c, idx) => {
           datasets.push({
             label: `Top ${idx + 1} min: #${c.globalIdx} (M${c.pileMod}/Č${c.cellInMod})`,
-            data: state.rows.map(r => getCellVoltageFromRow(r, state.selectedPileIdx, c.globalIdx)),
+            data: points.map(p => ({ x: p.x, y: getCellVoltageFromRow(p.row, state.selectedPileIdx, c.globalIdx) })),
             borderColor: ["#3b82f6", "#60a5fa", "#93c5fd"][idx],
             borderWidth: 1.8,
             borderDash: [2, 3],
@@ -1247,7 +1273,7 @@
         const col = CELL_PALETTE[idx % CELL_PALETTE.length];
         datasets.push({
           label: `Článek V${c.pileIdx + 1} • ${c.label}`,
-          data: state.rows.map(r => getCellVoltageFromRow(r, c.pileIdx, c.globalIdx)),
+          data: points.map(p => ({ x: p.x, y: getCellVoltageFromRow(p.row, c.pileIdx, c.globalIdx) })),
           borderColor: col,
           backgroundColor: col + "22",
           borderWidth: 2.2,
@@ -1258,44 +1284,20 @@
       });
 
       const hasAxis = id => datasets.some(ds => ds.yAxisID === id);
+      const xMin = state.zoomMs ? state.zoomMs.min : undefined;
+      const xMax = state.zoomMs ? state.zoomMs.max : undefined;
 
-      // Pokud už graf existuje a nezměnilo se téma, jen aktualizujeme data a osy bez resetu zoomu
       if (state.chart && state.chartTheme === isDark) {
-        const xScale = state.chart.scales?.x;
-        const wasZoomed = !resetZoomFlag && typeof state.chart.isZoomedOrPanned === "function" && state.chart.isZoomedOrPanned();
-        const prevMinLabel = wasZoomed && xScale ? state.chart.data.labels[xScale.min] : null;
-        const prevMaxLabel = wasZoomed && xScale ? state.chart.data.labels[xScale.max] : null;
-
-        state.chart.data.labels = labels;
         state.chart.data.datasets = datasets;
         state.chart.options.plugins.legend.display = datasets.length > 5;
+        state.chart.options.scales.x.min = xMin;
+        state.chart.options.scales.x.max = xMax;
         state.chart.options.scales.yCell.display = hasAxis("yCell");
         state.chart.options.scales.yDiff.display = hasAxis("yDiff");
         state.chart.options.scales.ySys.display = hasAxis("ySys");
         state.chart.options.scales.yPct.display = hasAxis("yPct");
         state.chart.options.scales.yTemp.display = hasAxis("yTemp");
-
-        if (resetZoomFlag) {
-          delete state.chart.options.scales.x.min;
-          delete state.chart.options.scales.x.max;
-          state.chart.update("none");
-          if (typeof state.chart.resetZoom === "function") {
-            state.chart.resetZoom("none");
-          }
-        } else if (wasZoomed && prevMinLabel != null && prevMaxLabel != null) {
-          const newMinIdx = labels.indexOf(prevMinLabel);
-          const newMaxIdx = labels.lastIndexOf(prevMaxLabel);
-          if (newMinIdx >= 0 && newMaxIdx > newMinIdx) {
-            state.chart.options.scales.x.min = newMinIdx;
-            state.chart.options.scales.x.max = newMaxIdx;
-          }
-          state.chart.update("none");
-        } else {
-          delete state.chart.options.scales.x.min;
-          delete state.chart.options.scales.x.max;
-          state.chart.update("none");
-        }
-
+        state.chart.update("none");
         updateZoomBadge();
         return;
       }
@@ -1306,12 +1308,13 @@
 
       state.chart = new Chart(ctx, {
         type: "line",
-        data: { labels, datasets },
+        data: { datasets },
         options: {
           responsive: true,
           maintainAspectRatio: false,
           animation: false,
-          interaction: { mode: "index", intersect: false },
+          parsing: false,
+          interaction: { mode: "nearest", axis: "x", intersect: false },
           plugins: {
             legend: {
               display: datasets.length > 5,
@@ -1322,26 +1325,48 @@
               titleColor: "#f8fafc",
               bodyColor: "#e2e8f0",
               padding: 10,
-              cornerRadius: 8
+              cornerRadius: 8,
+              callbacks: {
+                title: items => {
+                  const ts = items?.[0]?.parsed?.x;
+                  if (!ts) return "";
+                  const d = new Date(ts);
+                  return showDate
+                    ? d.toLocaleString("cs-CZ", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" })
+                    : d.toLocaleTimeString("cs-CZ", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+                }
+              }
             },
             zoom: {
               pan: {
                 enabled: true,
                 mode: "x",
-                onPanComplete: updateZoomBadge
+                onPanComplete: syncZoomStateFromChart
               },
               zoom: {
                 wheel: { enabled: true },
                 pinch: { enabled: true },
                 mode: "x",
-                onZoomComplete: updateZoomBadge
+                onZoomComplete: syncZoomStateFromChart
               }
             }
           },
           scales: {
             x: {
+              type: "linear",
+              min: xMin,
+              max: xMax,
               grid: { color: gridColor },
-              ticks: { color: tickColor, maxTicksLimit: 10 }
+              ticks: {
+                color: tickColor,
+                maxTicksLimit: 10,
+                callback: val => {
+                  const d = new Date(val);
+                  return showDate
+                    ? d.toLocaleString("cs-CZ", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" })
+                    : d.toLocaleTimeString("cs-CZ", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+                }
+              }
             },
             yCell: {
               type: "linear",
@@ -1391,15 +1416,10 @@
     }
 
     document.getElementById("resetZoomBtn").addEventListener("click", () => {
-      if (state.chart) {
-        delete state.chart.options.scales.x.min;
-        delete state.chart.options.scales.x.max;
-        if (typeof state.chart.resetZoom === "function") {
-          state.chart.resetZoom("none");
-        }
-        state.chart.update("none");
-        updateZoomBadge();
+      if (state.chart && typeof state.chart.resetZoom === "function") {
+        state.chart.resetZoom("none");
       }
+      renderChart(true);
     });
 
     function renderPilesAndModules(latest) {
@@ -1844,12 +1864,18 @@
     // --- Ovládací prvky ---
     document.getElementById("deviceSelect").addEventListener("change", e => {
       state.selectedDevice = e.target.value;
+      if (state.chart && typeof state.chart.resetZoom === "function") {
+        state.chart.resetZoom("none");
+      }
       renderChart(true);
       fetchTelemetry();
     });
 
     document.getElementById("rangeSelect").addEventListener("change", e => {
       state.rangeMinutes = Number(e.target.value);
+      if (state.chart && typeof state.chart.resetZoom === "function") {
+        state.chart.resetZoom("none");
+      }
       renderChart(true);
       fetchTelemetry();
     });
@@ -1872,13 +1898,13 @@
     document.getElementById("toggleTop3MaxBtn").addEventListener("click", e => {
       state.showTop3Max = !state.showTop3Max;
       e.target.classList.toggle("active", state.showTop3Max);
-      renderChart();
+      renderChart(false);
     });
 
     document.getElementById("toggleTop3MinBtn").addEventListener("click", e => {
       state.showTop3Min = !state.showTop3Min;
       e.target.classList.toggle("active", state.showTop3Min);
-      renderChart();
+      renderChart(false);
     });
 
     document.getElementById("clearCellsBtn").addEventListener("click", () => {
@@ -1888,7 +1914,7 @@
       document.getElementById("toggleTop3MaxBtn").classList.remove("active");
       document.getElementById("toggleTop3MinBtn").classList.remove("active");
       renderSelectedCellChips();
-      renderChart();
+      renderChart(false);
       const latest = state.latestRow || state.rows[state.rows.length - 1];
       if (latest) renderPilesAndModules(latest);
     });
