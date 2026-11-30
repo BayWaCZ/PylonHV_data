@@ -581,9 +581,10 @@
 
         <select id="rangeSelect" title="Časový rozsah grafu">
           <option value="60">Poslední 1 hodina (raw ~10s)</option>
-          <option value="360" selected>Posledních 6 hodin (raw ~10s)</option>
-          <option value="1440">Posledních 24 hodin (1 min)</option>
-          <option value="4320">Poslední 3 dny (5 min)</option>
+          <option value="180">Poslední 3 hodiny (20s)</option>
+          <option value="360" selected>Posledních 6 hodin (30s)</option>
+          <option value="1440">Posledních 24 hodin (2 min)</option>
+          <option value="4320">Poslední 3 dny (6 min)</option>
         </select>
 
         <button id="autoBtn" class="active" title="Automatické obnovování každých 10 s">Auto 10s: ZAP</button>
@@ -618,6 +619,7 @@
             </div>
           </div>
           <div style="display:flex; flex-wrap:wrap; align-items:center; gap:8px;">
+            <span id="zoomBadge" class="badge badge-amber" style="display:none;">Zoom aktivní</span>
             <button type="button" id="resetZoomBtn" class="btn-xs">Reset zoom</button>
             <div class="toggles" id="seriesToggles"></div>
           </div>
@@ -741,6 +743,7 @@
       autoRefresh: true,
       timerId: null,
       chart: null,
+      chartTheme: null,
       showTop3Max: false,
       showTop3Min: false,
       customCells: [],
@@ -934,9 +937,11 @@
     }
 
     function getSamplingLabel(minutes) {
-      if (minutes <= 360) return "raw (~10 s)";
-      if (minutes <= 1440) return "vzorkováno 1 min";
-      return "vzorkováno 5 min";
+      if (minutes <= 60) return "raw (~10 s)";
+      if (minutes <= 180) return "vzorkováno 20 s";
+      if (minutes <= 360) return "vzorkováno 30 s";
+      if (minutes <= 1440) return "vzorkováno 2 min";
+      return "vzorkováno 6 min";
     }
 
     function renderAll() {
@@ -1144,7 +1149,14 @@
       return found ? found.v : null;
     }
 
-    function renderChart() {
+    function updateZoomBadge() {
+      const badge = document.getElementById("zoomBadge");
+      if (!badge || !state.chart) return;
+      const zoomed = typeof state.chart.isZoomedOrPanned === "function" && state.chart.isZoomedOrPanned();
+      badge.style.display = zoomed ? "inline-block" : "none";
+    }
+
+    function renderChart(resetZoomFlag = false) {
       const isDark = document.documentElement.getAttribute("data-theme") === "dark";
       const gridColor = isDark ? "rgba(148, 163, 184, 0.12)" : "rgba(15, 23, 42, 0.08)";
       const tickColor = isDark ? "#94a3b8" : "#64748b";
@@ -1193,12 +1205,12 @@
       const top3Min = sortedCells.slice(0, 3);
       const top3Max = sortedCells.slice(-3).reverse();
 
-      const hasRawCellData = state.rows.some(r => Array.isArray(r.piles) && r.piles.length > 0);
+      const hasCellData = state.rows.some(r => Array.isArray(r.piles) && r.piles.length > 0);
       const hintEl = document.getElementById("chartHint");
-      if ((state.showTop3Max || state.showTop3Min || state.customCells.length > 0) && !hasRawCellData) {
-        hintEl.textContent = "U zvoleného delšího rozsahu nejsou v agregovaných bodech uloženy jednotlivé články – přepni na 1 h nebo 6 h pro křivky článků.";
+      if ((state.showTop3Max || state.showTop3Min || state.customCells.length > 0) && !hasCellData) {
+        hintEl.textContent = "U rozsahu 24 h a 3 dny nejsou v agregovaných bodech jednotlivé články – přepni na 1 h, 3 h nebo 6 h.";
       } else {
-        hintEl.textContent = "Kolečkem myši přibližuj, tažením posouvej; kliknutím na článek přidáš jeho křivku do grafu.";
+        hintEl.textContent = "Kolečkem myši přibližuj, tažením posouvej; zoom zůstane zachován i při obnovení dat.";
       }
 
       if (state.showTop3Max) {
@@ -1247,8 +1259,50 @@
 
       const hasAxis = id => datasets.some(ds => ds.yAxisID === id);
 
+      // Pokud už graf existuje a nezměnilo se téma, jen aktualizujeme data a osy bez resetu zoomu
+      if (state.chart && state.chartTheme === isDark) {
+        const xScale = state.chart.scales?.x;
+        const wasZoomed = !resetZoomFlag && typeof state.chart.isZoomedOrPanned === "function" && state.chart.isZoomedOrPanned();
+        const prevMinLabel = wasZoomed && xScale ? state.chart.data.labels[xScale.min] : null;
+        const prevMaxLabel = wasZoomed && xScale ? state.chart.data.labels[xScale.max] : null;
+
+        state.chart.data.labels = labels;
+        state.chart.data.datasets = datasets;
+        state.chart.options.plugins.legend.display = datasets.length > 5;
+        state.chart.options.scales.yCell.display = hasAxis("yCell");
+        state.chart.options.scales.yDiff.display = hasAxis("yDiff");
+        state.chart.options.scales.ySys.display = hasAxis("ySys");
+        state.chart.options.scales.yPct.display = hasAxis("yPct");
+        state.chart.options.scales.yTemp.display = hasAxis("yTemp");
+
+        if (resetZoomFlag) {
+          delete state.chart.options.scales.x.min;
+          delete state.chart.options.scales.x.max;
+          state.chart.update("none");
+          if (typeof state.chart.resetZoom === "function") {
+            state.chart.resetZoom("none");
+          }
+        } else if (wasZoomed && prevMinLabel != null && prevMaxLabel != null) {
+          const newMinIdx = labels.indexOf(prevMinLabel);
+          const newMaxIdx = labels.lastIndexOf(prevMaxLabel);
+          if (newMinIdx >= 0 && newMaxIdx > newMinIdx) {
+            state.chart.options.scales.x.min = newMinIdx;
+            state.chart.options.scales.x.max = newMaxIdx;
+          }
+          state.chart.update("none");
+        } else {
+          delete state.chart.options.scales.x.min;
+          delete state.chart.options.scales.x.max;
+          state.chart.update("none");
+        }
+
+        updateZoomBadge();
+        return;
+      }
+
       const ctx = document.getElementById("telemetryChart").getContext("2d");
       if (state.chart) state.chart.destroy();
+      state.chartTheme = isDark;
 
       state.chart = new Chart(ctx, {
         type: "line",
@@ -1273,12 +1327,14 @@
             zoom: {
               pan: {
                 enabled: true,
-                mode: "x"
+                mode: "x",
+                onPanComplete: updateZoomBadge
               },
               zoom: {
                 wheel: { enabled: true },
                 pinch: { enabled: true },
-                mode: "x"
+                mode: "x",
+                onZoomComplete: updateZoomBadge
               }
             }
           },
@@ -1330,11 +1386,19 @@
           }
         }
       });
+
+      updateZoomBadge();
     }
 
     document.getElementById("resetZoomBtn").addEventListener("click", () => {
-      if (state.chart && typeof state.chart.resetZoom === "function") {
-        state.chart.resetZoom();
+      if (state.chart) {
+        delete state.chart.options.scales.x.min;
+        delete state.chart.options.scales.x.max;
+        if (typeof state.chart.resetZoom === "function") {
+          state.chart.resetZoom("none");
+        }
+        state.chart.update("none");
+        updateZoomBadge();
       }
     });
 
@@ -1780,11 +1844,13 @@
     // --- Ovládací prvky ---
     document.getElementById("deviceSelect").addEventListener("change", e => {
       state.selectedDevice = e.target.value;
+      renderChart(true);
       fetchTelemetry();
     });
 
     document.getElementById("rangeSelect").addEventListener("change", e => {
       state.rangeMinutes = Number(e.target.value);
+      renderChart(true);
       fetchTelemetry();
     });
 
